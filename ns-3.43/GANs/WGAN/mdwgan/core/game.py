@@ -1,16 +1,9 @@
 """Game-theoretic epoch allocation between generator and discriminators.
 
-Sec. IV-D of the paper.  The two players bid for training epochs; utilities
-trade effectiveness (diminishing returns in epochs) against resource cost and
-against an interference term driven by the opponent's effectiveness.
-
-The key departure from a fixed schedule is that the effectiveness rates and
-per-epoch costs are *measured online* rather than fixed constants: kappa is
-re-estimated from the loss improvement each player actually realised per epoch
-last round, and c_epoch from the wall-clock seconds each epoch actually took.
-A coordinator whose inputs never change would return the same allocation every
-round and would be indistinguishable from a constant, so this state-dependence
-is what the `fixed-epochs` and `static-game` ablations are designed to isolate.
+The two players bid for training epochs; utilities trade effectiveness
+(diminishing returns in epochs) against resource cost and an interference term
+driven by the opponent.  Effectiveness rates and per-epoch costs are
+re-estimated online from the loss improvement and wall-clock time of each round.
 """
 import math
 from dataclasses import dataclass, field
@@ -48,7 +41,7 @@ class GameCoordinator:
         self.s = GameState(self.p.kappa_D, self.p.kappa_G,
                            self.p.c_epoch_D, self.p.c_epoch_G)
 
-    # -- utility components (Eqs. 20-22) -------------------------------------
+    # -- utility components -------------------------------------
     def _eff_D(self, E_D):
         return 1.0 - math.exp(-self.s.kappa_D * E_D)
 
@@ -107,7 +100,7 @@ class GameCoordinator:
                 else:
                     self.s.c_epoch_G = new
 
-    # -- best-response coordination (Sec. IV-D3) -----------------------------
+    # -- best-response coordination -----------------------------
     def allocate(self):
         """Two-pass bounded best-response search over the discrete strategy sets."""
         p = self.p
@@ -143,12 +136,7 @@ class GameCoordinator:
         return choice
 
     def equilibrium_gap(self):
-        """Fraction of rounds where both passes agreed (a true fixed point).
-
-        Reported in the paper's coordination analysis: the two-pass search is an
-        approximation, and this quantifies how often it coincides with a mutual
-        best response.
-        """
+        """Fraction of rounds where both passes agreed (a true fixed point)."""
         h = self.s.history
         if not h:
             return float("nan")
@@ -158,22 +146,11 @@ class GameCoordinator:
 # ---------------------------------------------------------------------------
 # Deadline-constrained epoch allocation.
 #
-# The unconstrained formulation above saturates: with no term that penalises a
-# long round, the best response is always the largest epoch count in the
-# strategy set, and after a few rounds the allocation is a constant.  That makes
-# the mechanism indistinguishable from a fixed schedule -- which our ablation
-# confirmed.
-#
-# In a vehicular deployment the binding constraint is not an abstract cost but a
-# *deadline*: the round must finish while the selected vehicles are still in
-# coverage.  Writing T_budget for the time the scheduler is willing to spend and
-# t_D, t_G for measured per-epoch wall-clock costs, the feasible set is
+# The round must finish while the selected vehicles are still in coverage:
 #
 #     E_D * t_D + E_G * t_G  <=  T_budget,
 #
-# which has an interior optimum and moves with the network state: when vehicles
-# are fast-moving (short residence) the budget shrinks and the allocation must
-# shift toward whichever player converts epochs into progress most efficiently.
+# with t_D, t_G the measured per-epoch times.
 # ---------------------------------------------------------------------------
 
 class DeadlineCoordinator(GameCoordinator):

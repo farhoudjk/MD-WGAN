@@ -1,43 +1,16 @@
 """Objective-adaptive configuration control.
 
-Every method evaluated so far -- ours included -- occupies a single fixed
-operating point, so each wins only the Eq. (8) scenario whose weights happen to
-suit it.  Measured on NGSIM: MD-GAN wins the accuracy- and network-weighted
-scenarios, FedAvg-GAN the delay-weighted one, ours the resource-weighted one.
-No configuration wins more than one.
+Maps the deployment's objective weights alpha to the training settings:
 
-That is a solvable problem rather than a fact of life, because the framework
-already exposes knobs that map onto the individual terms of Eq. (8):
+    top_k        number of active critics
+    E_G          generator steps per round
+    sync_every   generator steps between two synchronisations
+    lambda_sup   weight of the supervised term
+    sup_mode     supervision on the mean of the draws, or best-of-k
 
-    top_k        -> CPU term and traffic term  (fewer active critics)
-    E_G, E_D     -> training term vs CPU term  (more generator epochs converge
-                    faster per round but cost compute; measured interior
-                    optimum at E_G = 15)
-    sync_every   -> traffic term vs convergence (fewer synchronisations)
-    lambda_sup   -> RMSE against CRPS/PICP      (supervision vs calibration)
-    sup_mode     -> point error vs calibration  (mean vs best-of-k)
-
-A controller that reads the deployment's own alpha vector and moves the
-configuration toward the knobs that matter can therefore track the objective
-instead of being fixed to one corner of it.  The baselines cannot do this: MD-GAN
-activates every worker by construction, and HVS-GAN's scheduler optimises
-participation, not the training configuration.
-
-Two controllers are provided.
-
-`StaticPolicy` maps alpha to a configuration once, before training, from the
-analytic direction of each knob.  It is cheap and has no learning dynamics, so
-it isolates how much of the benefit comes from merely *knowing* the objective.
-
-`OnlineController` additionally adjusts during training from measured per-term
-costs, using a dual-ascent step on the normalised Eq. (8) terms: a term that is
-running above its weighted share pulls its own knob down.  This is the part
-that can respond to conditions the static map cannot anticipate -- congestion,
-unexpectedly slow nodes, a loss curve that plateaus early.
-
-Both are deliberately tiny.  Selection experiments showed that elaborate search
-(DQN, GA, lazy-greedy) buys nothing over trivial rules here, so the controller
-is a handful of bounded updates rather than another learned policy.
+`StaticPolicy` sets the configuration once, before training.
+`OnlineController` starts from the same map and updates it every round by dual
+ascent on the realised cost terms.
 """
 import numpy as np
 
@@ -50,8 +23,7 @@ BOUNDS = {
     "lambda_sup": (0.0, 25.0),
 }
 
-# Direction each knob pushes each Eq. (8) term: +1 means raising the knob
-# *increases* that term's cost. Derived from the measured sweeps, not assumed.
+# Effect of raising each knob on each cost term (+1: the term increases).
 #                  train   cpu   mem   lat  traffic
 DIRECTION = {
     "top_k":      (-1.0, +1.0, +1.0, +1.0, +1.0),
@@ -69,8 +41,7 @@ def _clip(name, v):
 class StaticPolicy:
     """Map an alpha vector to a configuration once, before training.
 
-    alpha = (alpha_G, alpha_1 cpu, alpha_2 mem, alpha_3 latency, alpha_4 traffic),
-    summing to one, exactly as in Eq. (8).
+    alpha = (training, compute, memory, latency, traffic), summing to one.
     """
 
     name = "static-policy"
@@ -85,8 +56,7 @@ class StaticPolicy:
     def configure(self):
         a = self.alpha
         cfg = dict(self.base)
-        # Score each knob by how much raising it would cost under this alpha:
-        # positive score means it is expensive here and should come down.
+        # Positive score: raising this knob is expensive under this alpha.
         for knob, d in DIRECTION.items():
             cost = float(np.dot(a, np.asarray(d, float)))
             lo, hi = BOUNDS[knob]
@@ -97,22 +67,18 @@ class StaticPolicy:
         cfg["top_k"] = int(round(cfg["top_k"]))
         cfg["E_G"] = int(round(cfg["E_G"]))
         cfg["sync_every"] = int(round(cfg["sync_every"]))
-        # Calibration-sensitive deployments keep best-of-k; a purely
-        # accuracy-weighted one does not need it and plain supervision is
-        # cheaper and gives slightly better RMSE.
+        # Accuracy-weighted deployments use mean supervision (slightly better RMSE);
+        # all others use best-of-k (better calibration).
         cfg["sup_mode"] = "mean" if a[0] > 0.35 else "best_of_k"
         return cfg
 
 
 class OnlineController(StaticPolicy):
-    """Static map plus dual ascent on the realised Eq. (8) terms.
+    """Static map plus dual ascent on the realised cost terms.
 
-    Each round the realised normalised terms are compared against the share
-    their weight entitles them to. A term consuming more than its share raises
-    its multiplier, which pushes the knobs that drive it downward; a term
-    running under budget relaxes. This is the standard dual update for a
-    weighted-sum objective, and it keeps the configuration tracking the
-    objective rather than a prediction of it.
+    A term that takes more than its weighted share of the realised total raises
+    its multiplier, which pushes down the settings that drive it; a term below
+    its share relaxes them.
     """
 
     name = "online-controller"
@@ -121,7 +87,7 @@ class OnlineController(StaticPolicy):
         super().__init__(alpha, base)
         self.lr = lr
         self.ema = ema
-        self.mult = np.ones(5)        # dual variables, one per Eq. (8) term
+        self.mult = np.ones(5)        # dual variables, one per cost term
         self.avg = None               # smoothed realised terms
         self.cfg = self.configure()
         self.history = []
@@ -157,7 +123,7 @@ class OnlineController(StaticPolicy):
 
 
 SCENARIOS = {
-    # (alpha_G, cpu, mem, latency, traffic) -- the four of Sec. V-F7 plus balanced
+    # (alpha_G, cpu, mem, latency, traffic)
     "balanced":  (0.20, 0.20, 0.20, 0.20, 0.20),
     "accuracy":  (0.40, 0.15, 0.15, 0.15, 0.15),
     "delay":     (0.15, 0.15, 0.15, 0.40, 0.15),
@@ -167,10 +133,8 @@ SCENARIOS = {
 
 
 # ---------------------------------------------------------------------------
-# Knob ablation.  The controller moves four knobs at once, so "adaptation
-# helps" does not say *which* knob carries the result.  `only` restricts the
-# policy to a subset, leaving the rest at their defaults, which isolates the
-# contribution of each.
+# Knob ablation: `only` restricts the policy to a subset of the knobs and
+# leaves the rest at their defaults.
 # ---------------------------------------------------------------------------
 
 class RestrictedPolicy(StaticPolicy):

@@ -1,12 +1,11 @@
-"""Reference implementations of the comparison methods.
+"""Comparison methods: HVS-GAN, FedAvg-GAN, MD-GAN and early-update MD-GAN.
 
-Each baseline is trained on the *same* NGSIM partitions, with the *same*
-conditional generator/critic backbone and the *same* evaluation protocol as the
-proposed framework, so differences reflect the coordination strategy rather
-than architecture or data handling.  Where a paper's description leaves a
-detail unspecified, the choice is noted inline and kept as close to the
-proposed method as possible so the comparison does not advantage either side.
+All use the same data partitions, conditional generator/critic backbone and
+evaluation protocol as the proposed framework; only the coordination strategy
+differs.
 """
+import math
+import random as _random
 import time
 
 import numpy as np
@@ -17,23 +16,91 @@ from .data import build_node_dataset_cached
 from .network import NetworkModel, NetworkParams
 
 
+def _cell_gid(cfg, node_ids):
+    """RSU index of a cell from its node ids (nodes are 1-based, RSU-major)."""
+    return (int(node_ids[0]) - 1) // max(cfg.disc_per_gen, 1)
+
+
+def feedback_arrives(cfg, net_model, gid, idxs, rng):
+    """Which vehicles' feedback reaches the RSU this round.
+
+    Same rule as the proposed framework (core/trainer.py): a vehicle whose
+    residence time tau in the cell expires before the round closes loses its
+    update, with completion probability exp(-scale * T_r / tau).  Independently,
+    each message is lost with probability cfg.packet_loss.  Applied to every
+    method so all are evaluated under the same channel.
+    """
+    out = []
+    scale = getattr(cfg, "dropout_scale", 1.0)
+    loss = getattr(cfg, "packet_loss", 0.0)
+    T = net_model.p.round_interval
+    for i in idxs:
+        ok = True
+        if cfg.mobility_dropout:
+            tau = net_model.residence_time(gid, i)
+            p_ok = math.exp(-scale * T / max(tau, 1e-6)) if math.isfinite(tau) else 1.0
+            ok = rng.random() <= p_ok
+        if ok and loss > 0 and rng.random() < loss:
+            ok = False
+        if ok:
+            out.append(i)
+    return out
+
+
+class _BaselineControl:
+    """The objective-adaptive controller attached to a multi-critic baseline.
+
+    Same StaticPolicy / OnlineController, directions and bounds as the proposed
+    framework.  The reference configuration is the baseline's own: every critic
+    active (k = K), E_G = fixed_E_G, S = 1, the baseline's lambda_sup.
+      k          -> critics that train this round, drawn uniformly;
+      E_G        -> generator steps per round;
+      S          -> one synchronisation every S generator steps;
+      lambda_sup -> weight of the supervised term in the generator loss.
+    With adaptive_cfg == "none" the baseline runs unchanged.
+    """
+
+    def __init__(self, cfg, K, gid):
+        self.K = K
+        self.ctrl = None
+        if getattr(cfg, "adaptive_cfg", "none") == "none":
+            return
+        from .adaptive import StaticPolicy, OnlineController, BOUNDS
+        base = dict(top_k=K, E_G=cfg.fixed_E_G, sync_every=1, lambda_sup=cfg.lambda_sup)
+        if cfg.adaptive_cfg == "static":
+            self.ctrl = StaticPolicy(cfg.objective_weights, base)
+            self.ctrl.cfg = self.ctrl.configure()
+        else:
+            self.ctrl = OnlineController(cfg.objective_weights, base)
+        self.rng = _random.Random(cfg.seed * 7919 + gid)
+
+    def settings(self, cfg):
+        """(active critic indices, E_G, S, lambda_sup) for this round."""
+        if self.ctrl is None:
+            return list(range(self.K)), cfg.fixed_E_G, 1, cfg.lambda_sup
+        c = self.ctrl.cfg
+        k = max(1, min(int(c["top_k"]), self.K))
+        active = sorted(self.rng.sample(range(self.K), k))
+        return active, int(c["E_G"]), int(c["sync_every"]), float(c["lambda_sup"])
+
+    def update(self, wasserstein, net, metrics_norm):
+        if self.ctrl is None or not hasattr(self.ctrl, "update"):
+            return
+        nz = lambda v, m: float(np.clip(v / max(m, 1e-9), 0.0, 1.0))
+        self.ctrl.update([
+            nz(abs(wasserstein), 1.0),
+            nz(net["cpu_usage"], metrics_norm.get("cpu_max", 100.0)),
+            nz(net["memory_usage"], metrics_norm.get("memory_max", 2000.0)),
+            nz(net["latency"], metrics_norm.get("latency_max", 60.0)),
+            nz(net["network_traffic"], metrics_norm.get("traffic_max", 5e6)),
+        ])
+
+
 # ---------------------------------------------------------------------------
-# HVS-GAN  (Wu, Lin & Wang, "Federated training generative adversarial networks
-# for heterogeneous vehicle scheduling in IoV", IEEE IoT-J 2024; ref [19])
-#
-# Method as described: a *federated* GAN in which each selected intelligent
-# connected vehicle (ICV) trains a full local GAN (generator and discriminator)
-# on its own data; a central server aggregates the local models by FedAvg each
-# round.  Vehicle heterogeneity -- differing model sizes, compute and training
-# cost -- is handled by a DDPG agent at the server that *schedules* which
-# vehicles participate, trading training contribution against cost.
-#
-# Key architectural contrasts with the proposed framework, which are the point
-# of the comparison:
-#   * one discriminator per vehicle, each paired with its own local generator;
-#     there is no multi-discriminator ensemble feeding a shared generator
-#   * coordination is centralised parameter aggregation, not per-RSU control
-#   * scheduling is a continuous-action DDPG policy, not discrete subset choice
+# HVS-GAN (Wu, Lin & Wang, "Federated training generative adversarial networks
+# for heterogeneous vehicle scheduling in IoV", IEEE IoT-J 2024).  Each scheduled
+# vehicle trains a full local GAN; a server aggregates the models by FedAvg and
+# schedules the vehicles with a DDPG agent.
 # ---------------------------------------------------------------------------
 
 class _Actor(torch.nn.Module):
@@ -80,8 +147,10 @@ class HVSGAN:
     def __init__(self, cfg, node_ids, device):
         self.cfg = cfg
         self.device = device
+        self.gid = _cell_gid(cfg, node_ids)
+        self._drop_rng = _random.Random(cfg.seed * 977 + self.gid)
         self.rng = np.random.default_rng(cfg.seed)
-        if cfg.noniid in ("ngsim", "ngsim-shuffled"):
+        if cfg.noniid in ("ngsim", "ngsim-shuffled", "tgsim"):
             # Full-NGSIM experiments: same shards as the proposed framework.
             from .trainer import load_cell_data
             self.data = load_cell_data(cfg, node_ids)
@@ -203,17 +272,21 @@ class HVSGAN:
                 self.gopts[i].step()
                 g_steps += 1
 
+        # Vehicles that left coverage (or whose upload was lost) before the
+        # round closed contribute nothing to the aggregate.
+        arrived = feedback_arrives(cfg, net_model, self.gid, selected, self._drop_rng)
+
         # FedAvg aggregation at the server, weighted by local sample count.
-        if selected:
-            w = np.array([len(self.data[i]["ctx_train"]) for i in selected], float)
+        if arrived:
+            w = np.array([len(self.data[i]["ctx_train"]) for i in arrived], float)
             w = w / w.sum()
             gsd = {k: sum(float(wi) * self.gens[i].state_dict()[k].float()
-                          for wi, i in zip(w, selected))
+                          for wi, i in zip(w, arrived))
                    for k in self.global_gen.state_dict()}
             self.global_gen.load_state_dict(gsd)
 
         self.staleness += 1
-        for i in selected:
+        for i in arrived:
             self.staleness[i] = 0
 
         # Reward: training progress against the scheduling cost of the chosen
@@ -229,12 +302,13 @@ class HVSGAN:
 
         work = (d_steps + g_steps) * cfg.batch_size / 1000.0
         net = net_model.round_cost(
-            gid=0, subset=selected, rnd=rnd,
+            gid=self.gid, subset=selected, rnd=rnd,
             payload_bytes=net_model.payload_bytes(self.global_gen, cfg),
             E_D=cfg.fixed_E_D, E_G=cfg.fixed_E_G,
             compute_seconds=time.time() - t0,
             work_units=work, sync_steps=max(g_steps, 1))
-        rec = {"round": rnd, "generator": 0, "subset": selected,
+        rec = {"round": rnd, "generator": self.gid, "subset": selected,
+               "n_arrived": len(arrived),
                "E_D": cfg.fixed_E_D, "E_G": cfg.fixed_E_G,
                "wasserstein": float(np.mean([self.losses[i] for i in selected])) if selected else 0.0,
                "reward": reward, "d_steps": d_steps, "g_steps": g_steps,
@@ -296,9 +370,7 @@ class HVSGAN:
 
 
 # ---------------------------------------------------------------------------
-# FedAvg-GAN: the standard federated-learning control.  Identical to HVS-GAN
-# except that participants are chosen uniformly at random each round instead of
-# by a learned scheduler.  Isolates what the DDPG scheduling actually buys.
+# FedAvg-GAN: HVS-GAN with participants drawn uniformly at random.
 # ---------------------------------------------------------------------------
 
 class FedAvgGAN(HVSGAN):
@@ -317,10 +389,8 @@ class FedAvgGAN(HVSGAN):
 
 # ---------------------------------------------------------------------------
 # MD-GAN (Hardy, Le Merrer & Sericola, IPDPS 2019): one central generator, one
-# discriminator per worker, every worker active each round.  Workers swap
-# discriminators periodically so no discriminator overfits its local shard.
-# This is the canonical multi-discriminator reference the proposed framework
-# extends, so it isolates the contribution of *selective* participation.
+# discriminator per worker, every worker active each round, with discriminators
+# swapped between workers periodically.
 # ---------------------------------------------------------------------------
 
 class MDGAN:
@@ -329,8 +399,10 @@ class MDGAN:
     def __init__(self, cfg, node_ids, device, swap_every=5):
         self.cfg, self.device = cfg, device
         self.rng = np.random.default_rng(cfg.seed)
+        self.gid = _cell_gid(cfg, node_ids)
+        self._drop_rng = _random.Random(cfg.seed * 977 + self.gid)
         self.swap_every = swap_every
-        if cfg.noniid in ("ngsim", "ngsim-shuffled"):
+        if cfg.noniid in ("ngsim", "ngsim-shuffled", "tgsim"):
             # Full-NGSIM experiments: same shards as the proposed framework.
             from .trainer import load_cell_data
             self.data = load_cell_data(cfg, node_ids)
@@ -348,6 +420,7 @@ class MDGAN:
                       for d in self.discs]
         # Which data shard each discriminator currently sits on.
         self.assign = list(range(self.K))
+        self.control = _BaselineControl(cfg, self.K, self.gid)
         self.history = []
 
     def _batch(self, shard):
@@ -365,8 +438,10 @@ class MDGAN:
         d_steps = g_steps = 0
         losses = []
         # All K discriminators participate every round -- the defining contrast
-        # with the proposed framework's selected subset.
-        for j in range(self.K):
+        # with the proposed framework's selected subset.  Under the controller
+        # (adaptive_cfg != none) only k of them train.
+        active, E_G, S, lam = self.control.settings(cfg)
+        for j in active:
             shard = self.assign[j]
             for _ in range(cfg.fixed_E_D):
                 ctx, real_y = self._batch(shard)
@@ -382,18 +457,21 @@ class MDGAN:
                 self.dopts[j].step(); d_steps += 1
             losses.append(float(loss.item()) if d_steps else 0.0)
 
-        for _ in range(cfg.fixed_E_G):
+        # Critic feedback from workers that left coverage is lost.
+        arrived = feedback_arrives(cfg, net_model, self.gid, active, self._drop_rng)
+        self.last_arrived = arrived
+        for _ in range(E_G if arrived else 0):
             self.gopt.zero_grad()
             total = 0.0
-            for j in range(self.K):
+            for j in arrived:
                 ctx, real_y = self._batch(self.assign[j])
                 if ctx is None:
                     continue
                 fake_y = self.gen(ctx)
-                t = -self.discs[j](ctx, fake_y).mean() / self.K
-                if cfg.lambda_sup > 0:
-                    t = t + cfg.lambda_sup * torch.nn.functional.smooth_l1_loss(
-                        fake_y, real_y) / self.K
+                t = -self.discs[j](ctx, fake_y).mean() / len(arrived)
+                if lam > 0:
+                    t = t + lam * torch.nn.functional.smooth_l1_loss(
+                        fake_y, real_y) / len(arrived)
                 total = total + t
             if not torch.is_tensor(total):
                 break
@@ -405,18 +483,22 @@ class MDGAN:
         if rnd % self.swap_every == 0 and rnd > 0:
             self.rng.shuffle(self.assign)
 
-        work = (d_steps + g_steps * self.K) * cfg.batch_size / 1000.0
+        n_act = self.K if self.control.ctrl is None else len(active)
+        work = (d_steps + g_steps * n_act) * cfg.batch_size / 1000.0
         net = net_model.round_cost(
-            gid=0, subset=list(range(self.K)), rnd=rnd,
+            gid=self.gid, subset=active, rnd=rnd,
             payload_bytes=net_model.payload_bytes(self.gen, cfg),
-            E_D=cfg.fixed_E_D, E_G=cfg.fixed_E_G,
+            E_D=cfg.fixed_E_D, E_G=E_G,
             compute_seconds=time.time() - t0,
-            work_units=work, sync_steps=max(g_steps, 1))
-        rec = {"round": rnd, "generator": 0, "subset": list(range(self.K)),
-               "E_D": cfg.fixed_E_D, "E_G": cfg.fixed_E_G,
-               "wasserstein": float(np.mean(losses)) if losses else 0.0,
+            work_units=work, sync_steps=max(g_steps, 1) / max(S, 1))
+        wass = float(np.mean(losses)) if losses else 0.0
+        self.control.update(wass, net, metrics_norm)
+        rec = {"round": rnd, "generator": self.gid, "subset": active,
+               "n_arrived": len(self.last_arrived),
+               "E_D": cfg.fixed_E_D, "E_G": E_G, "sync_every": S, "lambda_sup": lam,
+               "wasserstein": wass,
                "reward": 0.0, "d_steps": d_steps, "g_steps": g_steps,
-               "n_active": self.K, **net}
+               "n_active": len(active), **net}
         self.history.append(rec)
         return rec
 
@@ -424,14 +506,10 @@ class MDGAN:
 
 
 # ---------------------------------------------------------------------------
-# Early-update MD-GAN (Jafari Kaleibar & Litoiu, MASCOTS 2025): the authors'
-# earlier multi-discriminator design, ported from scratch/dsrc-simulations4.cc
-# into the common protocol.  Every discriminator trains every round at fixed
-# epochs, but a node *transmits* only when its loss improves on its own best so
-# far: a critic sends feedback only if its loss improved, and the generator
-# trains on whatever feedback arrived (asynchronous, minimum one report) and
-# broadcasts new samples only if its own loss improved.  No discriminator swap
-# and no selection, learning or coordination -- fixed training parameters.
+# Early-update MD-GAN (Jafari Kaleibar & Litoiu, MASCOTS 2025).  Every
+# discriminator trains every round, but a node transmits only when its loss
+# improves on its own best so far; the generator trains on whatever feedback
+# arrived and broadcasts new samples only if its own loss improved.
 # ---------------------------------------------------------------------------
 
 class EarlyUpdateMDGAN(MDGAN):
@@ -448,7 +526,8 @@ class EarlyUpdateMDGAN(MDGAN):
         t0 = time.time()
         d_steps = g_steps = 0
         losses, improved = [], []
-        for j in range(self.K):
+        active, E_G, S, lam = self.control.settings(cfg)
+        for j in active:
             loss = None
             for _ in range(cfg.fixed_E_D):
                 ctx, real_y = self._batch(j)
@@ -471,20 +550,25 @@ class EarlyUpdateMDGAN(MDGAN):
                 self.best_d[j] = lv
                 improved.append(j)
 
+        # Improved critics transmit; an uplink from a vehicle that left
+        # coverage (or was lost) never reaches the generator.  Traffic still
+        # counts every transmitted uplink.
+        heard = feedback_arrives(cfg, net_model, self.gid, improved, self._drop_rng)
+        self.last_arrived = heard
         g_loss = None
-        if len(improved) >= self.min_feedback:
-            for _ in range(cfg.fixed_E_G):
+        if len(heard) >= self.min_feedback:
+            for _ in range(E_G):
                 self.gopt.zero_grad()
                 total = 0.0
-                for j in improved:
+                for j in heard:
                     ctx, real_y = self._batch(j)
                     if ctx is None:
                         continue
                     fake_y = self.gen(ctx)
-                    t = -self.discs[j](ctx, fake_y).mean() / len(improved)
-                    if cfg.lambda_sup > 0:
-                        t = t + cfg.lambda_sup * torch.nn.functional.smooth_l1_loss(
-                            fake_y, real_y) / len(improved)
+                    t = -self.discs[j](ctx, fake_y).mean() / len(heard)
+                    if lam > 0:
+                        t = t + lam * torch.nn.functional.smooth_l1_loss(
+                            fake_y, real_y) / len(heard)
                     total = total + t
                 if not torch.is_tensor(total):
                     break
@@ -497,24 +581,27 @@ class EarlyUpdateMDGAN(MDGAN):
             self.best_g = g_loss
 
         # Traffic: uplink feedback from improved critics only; downlink sample
-        # broadcast to every critic only when the generator improved.
+        # broadcast to every active critic only when the generator improved.
         payload = net_model.payload_bytes(self.gen, cfg)
         uplinks = improved
         work = (d_steps + g_steps * max(len(improved), 1)) * cfg.batch_size / 1000.0
         net = net_model.round_cost(
-            gid=0, subset=uplinks, rnd=rnd, payload_bytes=payload,
-            E_D=cfg.fixed_E_D, E_G=cfg.fixed_E_G,
+            gid=self.gid, subset=uplinks, rnd=rnd, payload_bytes=payload,
+            E_D=cfg.fixed_E_D, E_G=E_G,
             compute_seconds=time.time() - t0,
-            work_units=work, sync_steps=max(g_steps, 1))
-        sync = max(g_steps, 1)
+            work_units=work, sync_steps=max(g_steps, 1) / max(S, 1))
+        sync = max(g_steps, 1) / max(S, 1)
         # round_cost counted one down + one up per uplink critic; correct it to
         # (uplinks) up + (K if generator improved else 0) down.
-        down = (self.K if g_improved else 0)
+        down = (len(active) if g_improved else 0)
         net["network_traffic"] = float(payload * net_model.p.protocol_overhead
                                        * sync * (len(uplinks) + down))
-        rec = {"round": rnd, "generator": 0, "subset": list(range(self.K)),
-               "E_D": cfg.fixed_E_D, "E_G": cfg.fixed_E_G,
-               "wasserstein": float(np.mean(losses)) if losses else 0.0,
+        wass = float(np.mean(losses)) if losses else 0.0
+        self.control.update(wass, net, metrics_norm)
+        rec = {"round": rnd, "generator": self.gid, "subset": active,
+               "n_arrived": len(self.last_arrived),
+               "E_D": cfg.fixed_E_D, "E_G": E_G, "sync_every": S, "lambda_sup": lam,
+               "wasserstein": wass,
                "reward": 0.0, "d_steps": d_steps, "g_steps": g_steps,
                "n_active": len(improved), "n_uplink": len(uplinks),
                "g_broadcast": int(g_improved), **net}

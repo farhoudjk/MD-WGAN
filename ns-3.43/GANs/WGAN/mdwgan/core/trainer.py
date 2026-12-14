@@ -1,12 +1,9 @@
-"""Federated MD-WGAN training loop (Algorithm 1).
+"""Federated MD-WGAN training loop.
 
-One RSU-hosted generator per cell, each paired with a pool of vehicle-hosted
-discriminators holding disjoint NGSIM partitions.  Each round runs the four
-steps of Sec. IV-A: DQN subset selection, game-theoretic epoch allocation,
-distributed WGAN-GP training with ensemble generator feedback, and monitoring.
-
-Every mechanism the paper claims as a contribution can be switched off here
-independently, which is what the ablation suite drives.
+One generator per RSU, each with a pool of vehicle-hosted critics holding
+disjoint data partitions.  Each round runs configuration, critic selection,
+epoch allocation, distributed WGAN-GP training and monitoring.  Every mechanism
+can be switched off independently through `Config`.
 """
 import json
 import math
@@ -17,7 +14,7 @@ from dataclasses import dataclass, field, asdict
 import numpy as np
 import torch
 
-from .data import (build_node_dataset, build_node_dataset_cached,
+from .data import (WGAN_DIR, build_node_dataset, build_node_dataset_cached,
                    build_spatial_partitions)
 from .models import Generator, Critic, gradient_penalty
 from .game import GameCoordinator, GameParams, DeadlineCoordinator
@@ -49,35 +46,37 @@ class Config:
     # -- ablation switches ---------------------------------------------------
     selector: str = "dqn"           # dqn | random | greedy | roundrobin | all
     use_game: bool = True           # False -> fixed (E_D, E_G)
-    adaptive_game: bool = True      # False -> static (paper Table IV) utilities
+    adaptive_game: bool = True      # False -> static utilities
     use_ensemble: bool = True       # False -> single-discriminator feedback
     ensemble_weighting: str = "uniform"   # uniform | performance
     fixed_E_D: int = 50
     fixed_E_G: int = 5
-    conditional: bool = True        # False -> unconditional G(z) (old code)
+    conditional: bool = True        # False -> unconditional G(z)
     lambda_sup: float = 10.0        # supervised (reconstruction) weight; 0 -> pure adversarial
     sup_mode: str = "mean"          # mean | best_of_k -- see generator step
     sup_k: int = 8                  # draws for best_of_k
     lambda_div: float = 0.0         # diversity (mode-seeking) regulariser weight
     use_adversarial: bool = True    # False -> supervised-only (no critic feedback)
-    noniid: str = "natural"         # natural | shuffled | segment | lane | iid-split | ngsim | ngsim-shuffled
+    noniid: str = "natural"         # natural | shuffled | segment | lane | iid-split | ngsim | ngsim-shuffled | tgsim
     tracks_per_node: int = 40       # ngsim: trajectories per discriminator shard
-    source_csv: str = "/home/ubuntu/ns-allinone-3.43/ns-3.43/GANs/WGAN/data.csv"
+    source_csv: str = os.path.join(WGAN_DIR, "data.csv")
     mobility_dropout: bool = True   # vehicles leaving coverage lose their update
+    dropout_scale: float = 1.0      # sensitivity: multiplies T_r / tau in the dropout rule
+    packet_loss: float = 0.0        # sensitivity: each feedback message lost w.p. this
     deadline_game: bool = False     # allocate epochs under a residence-derived deadline
     deadline_quantile: float = 0.5  # which selected vehicle's dwell sets the budget
-    adaptive_cfg: str = "none"      # none | static | online -- Eq.(8)-aware control
+    adaptive_cfg: str = "none"      # none | static | online -- objective-adaptive control
     adaptive_knobs: tuple = ()      # restrict control to these knobs (ablation)
     method: str = "mdwgan"          # mdwgan | hvs-gan | fedavg-gan | md-gan
     gamma_nash: float = 0.7         # interference coefficient (GameParams)
 
-    # Reward weights (w1..w5), Eq. (16).
+    # Reward weights (w1..w5).
     reward_weights: tuple = (0.2, 0.2, 0.2, 0.2, 0.2)
-    # Objective weights (alpha_G, alpha_1..4), Eq. (8).
+    # Objective weights (alpha_G, alpha_1..4).
     objective_weights: tuple = (0.2, 0.2, 0.2, 0.2, 0.2)
 
-    data_root: str = "/home/ubuntu/ns-allinone-3.43/ns-3.43/GANs/WGAN/datasets"
-    out_root: str = "/home/ubuntu/ns-allinone-3.43/ns-3.43/GANs/WGAN/mdwgan/runs"
+    data_root: str = os.path.join(WGAN_DIR, "datasets")
+    out_root: str = os.path.join(WGAN_DIR, "mdwgan", "runs")
     device: str = "cpu"
     eval_every: int = 1
     eval_samples: int = 16
@@ -108,13 +107,9 @@ def _shuffle_partitions(datasets, seed=0):
 
 
 def load_cell_data(cfg, node_ids, gid=0):
-    """Datasets for one RSU's discriminator pool, under cfg.noniid.
+    """Datasets for one RSU's critic pool, under cfg.noniid.
 
-    Shared by the proposed framework and every baseline, so all methods train
-    and evaluate on identical shards.  For segment/lane/iid-split the NGSIM
-    source is partitioned directly with one global scaler, so cross-node
-    heterogeneity survives normalisation; the shipped per-node CSVs are random
-    splits scaled per node, which makes every shard N(0,1).
+    Shared by the proposed framework and every baseline.
     """
     if cfg.noniid in ("ngsim", "ngsim-shuffled"):
         # Full NGSIM release, site-aware shards with equal data per vehicle
@@ -125,6 +120,15 @@ def load_cell_data(cfg, node_ids, gid=0):
             test_frac=cfg.test_frac, seed=cfg.seed,
             tracks_per_node=cfg.tracks_per_node,
             shuffled=(cfg.noniid == "ngsim-shuffled"))
+        return [parts[nid - 1] for nid in node_ids]
+    if cfg.noniid == "tgsim":
+        # Second dataset (TGSIM I-90/I-94), same pipeline as the full NGSIM.
+        from .ngsim import build_ngsim_partitions, TGSIM_CSV, TGSIM_SITES
+        parts = build_ngsim_partitions(
+            cfg.n_generators, cfg.disc_per_gen, window=cfg.window,
+            test_frac=cfg.test_frac, seed=cfg.seed,
+            tracks_per_node=cfg.tracks_per_node,
+            csv_path=TGSIM_CSV, sites=TGSIM_SITES)
         return [parts[nid - 1] for nid in node_ids]
     if cfg.noniid in ("segment", "lane", "iid-split"):
         scheme = "random" if cfg.noniid == "iid-split" else cfg.noniid
@@ -190,7 +194,7 @@ class GeneratorCell:
         import random as _random
         self._rng = _random.Random(cfg.seed * 977 + gid)
 
-        # Objective-adaptive controller (Eq. 8 aware). `None` reproduces the
+        # Objective-adaptive controller. `None` reproduces the
         # fixed-configuration behaviour of every baseline.
         self.ctrl = None
         self.sync_every = 1
@@ -234,7 +238,7 @@ class GeneratorCell:
         return self.gen(torch.zeros_like(ctx))
 
     def state_vector(self, net):
-        """Eq. (14): the 7-dimensional RL state."""
+        """The 7-dimensional state of the DQN agent."""
         losses = [v for v in self.disc_loss_ema.values() if v is not None]
         return np.array([
             float(np.mean(losses)) if losses else 0.0,
@@ -250,10 +254,7 @@ class GeneratorCell:
         t0 = time.time()
 
         # --- Step 0: objective-adaptive configuration -----------------------
-        # The controller reads the deployment's own alpha vector (Eq. 8) and
-        # moves the knobs that drive the terms that weighting cares about.
-        # Without it the framework sits at one operating point and can only win
-        # the scenario that point happens to suit.
+        # The controller maps the deployment's alpha vector to the settings.
         k_eff, eg_eff, sup_eff = cfg.top_k, None, cfg.sup_mode
         if self.ctrl is not None:
             c = self.ctrl.cfg
@@ -346,14 +347,11 @@ class GeneratorCell:
             prev = self.disc_loss_ema[i]
             self.disc_loss_ema[i] = v if prev is None else 0.7 * prev + 0.3 * v
 
-        # Vehicles that leave the serving RSU's coverage before the round
-        # closes cannot return their critic feedback, so their update is lost
-        # and the generator must proceed with whatever arrived.  This is the
-        # cost that mobility-aware selection exists to avoid; with it disabled
-        # the environment is effectively static and every selector is equal.
+        # Vehicles that leave the RSU's coverage before the round closes cannot
+        # return their feedback, so their update is lost.
         dropped = []
         if cfg.mobility_dropout:
-            T = net_model.p.round_interval
+            T = net_model.p.round_interval * cfg.dropout_scale
             for i in subset:
                 tau = net_model.residence_time(self.gid, i)
                 p_ok = math.exp(-T / max(tau, 1e-6)) if math.isfinite(tau) else 1.0
@@ -364,21 +362,24 @@ class GeneratorCell:
                 subset_eff = []
         else:
             subset_eff = list(subset)
+        # Independent message loss (sensitivity study); off by default, and
+        # drawn only when enabled so default runs keep their RNG sequence.
+        if cfg.packet_loss > 0:
+            lost = [i for i in subset_eff if self._rng.random() < cfg.packet_loss]
+            dropped += lost
+            subset_eff = [i for i in subset_eff if i not in lost]
 
-        # Generator update against the ensemble (Eqs. 23-24).
+        # Generator update against the ensemble.
         g_t0 = time.time()
         if cfg.use_ensemble:
             active = subset_eff
         else:
-            # Single-discriminator feedback: the original implementation's
-            # behaviour, kept as an ablation arm.
+            # Ablation: feedback from a single discriminator.
             active = subset_eff[:1]
 
         if not active:
-            # Every selected vehicle left coverage before the round closed, so
-            # no critic feedback arrived and the generator cannot be updated.
-            # The round still costs what it cost; this is the failure mode that
-            # mobility-aware selection exists to avoid.
+            # Every selected vehicle left coverage, so the generator is not
+            # updated; the round still costs what it cost.
             weights = []
         elif cfg.ensemble_weighting == "performance" and len(active) > 1:
             # Weight each critic by how well it is currently discriminating:
@@ -404,16 +405,12 @@ class GeneratorCell:
                     term = w * adv
                     adv_val = float(adv.item())
                 else:
-                    # Supervised-only arm: isolates how much the adversarial
-                    # game contributes beyond plain conditional regression.
+                    # Supervised-only ablation.
                     term = torch.zeros((), device=fake_y.device)
 
                 if cfg.lambda_div > 0 and cfg.conditional:
                     # Mode-seeking regulariser (Mao et al., MSGAN): maximise the
-                    # ratio of output distance to latent distance, which
-                    # directly penalises a generator for ignoring z.  Without
-                    # it the supervised term drives every draw to the
-                    # conditional mean and the model stops being generative.
+                    # ratio of output distance to latent distance.
                     z1 = torch.randn(ctx.size(0), self.gen.noise_dim, device=ctx.device)
                     z2 = torch.randn(ctx.size(0), self.gen.noise_dim, device=ctx.device)
                     y1, y2 = self.gen(ctx, z1), self.gen(ctx, z2)
@@ -422,16 +419,10 @@ class GeneratorCell:
                     term = term - w * cfg.lambda_div * (d_y / (d_z + 1e-8)).mean()
 
                 if cfg.lambda_sup > 0:
-                    # The critic rewards distributional realism, which does not
-                    # by itself constrain per-sample error; without this term the
-                    # generator is free to drift anywhere inside the data
-                    # manifold and RMSE/MAE diverge.  Standard conditional-GAN
-                    # practice, and ablated via lambda_sup=0.
+                    # Supervised term, weighted by lambda_sup.
                     if sup_eff == "best_of_k":
-                        # Best-of-k ("winner-take-all") supervision: only the
-                        # closest of k draws is penalised, so the generator may
-                        # spread its other draws over alternative futures
-                        # instead of collapsing every draw onto the mean.
+                        # Best-of-k supervision: only the closest of k draws is
+                        # penalised, which keeps the draws diverse.
                         draws = torch.stack([self._gen_forward(ctx)
                                              for _ in range(cfg.sup_k)])
                         err = (draws - real_y.unsqueeze(0)).abs().mean(2)
@@ -467,9 +458,7 @@ class GeneratorCell:
             E_D=E_D, E_G=E_G, compute_seconds=time.time() - t0,
             work_units=work, sync_steps=max(g_steps, 1) / max(self.sync_every, 1))
 
-        # Close the loop: the online controller sees the normalised Eq. (8)
-        # terms this round actually realised and re-tunes the knobs that drive
-        # whichever term is consuming more than its weighted share.
+        # The online controller receives the normalised cost terms of this round.
         if self.ctrl is not None and hasattr(self.ctrl, "update"):
             nz = lambda v, m: float(np.clip(v / max(m, 1e-9), 0.0, 1.0))
             self.ctrl.update([
@@ -526,22 +515,10 @@ class GeneratorCell:
     def evaluate(self):
         """Held-out next-step accuracy plus distributional and probabilistic scores.
 
-        RMSE/MAE alone are misleading for a conditional generative model: both
-        are minimised by predicting the conditional mean, which is precisely
-        mode collapse.  A generator that ignores z entirely scores well on them.
-        We therefore also report:
-
-          * minADE_k  -- best-of-k error, the standard multi-modal trajectory
-            metric (Social-GAN and successors): a model is credited if *any* of
-            k sampled futures is close, which rewards covering the plausible
-            set rather than averaging it away.
-          * CRPS      -- continuous ranked probability score, a strictly proper
-            scoring rule for the whole predictive distribution.  It is minimised
-            only by the true conditional law, so unlike RMSE it cannot be gamed
-            by collapsing to the mean.
-          * PICP      -- prediction-interval coverage probability: the fraction
-            of targets inside the model's own central 90% interval.  Measures
-            calibration; 0.90 is ideal, below means overconfident.
+          * RMSE / MAE -- error of the mean over the draws;
+          * minADE_k   -- error of the closest of k draws;
+          * CRPS       -- continuous ranked probability score;
+          * PICP       -- fraction of targets inside the central 90% interval;
           * mode coverage / JS -- marginal distributional fidelity.
         """
         self.gen.eval()
@@ -596,11 +573,7 @@ class GeneratorCell:
 def crps_ensemble(draws, target):
     """CRPS of an ensemble forecast, averaged over samples and features.
 
-    CRPS = E|X - y| - 0.5 E|X - X'|, the standard energy-form estimator for a
-    finite ensemble.  It is a *strictly proper* scoring rule: it is minimised
-    only when the predictive distribution equals the true conditional law, so a
-    generator cannot improve it by collapsing onto the conditional mean the way
-    it can with RMSE.
+    CRPS = E|X - y| - 0.5 E|X - X'|.
     """
     K = draws.shape[0]
     term1 = np.abs(draws - target[None]).mean(0)
@@ -610,11 +583,7 @@ def crps_ensemble(draws, target):
 
 
 def mode_coverage(real, fake, bins=20):
-    """Fraction of occupied real-data histogram cells the generator reaches.
-
-    A standard, cheap mode-collapse diagnostic: a collapsed generator covers
-    few of the bins the real data occupies, even when its RMSE looks fine.
-    """
+    """Fraction of occupied real-data histogram cells the generator reaches."""
     cov = []
     for j in range(real.shape[1]):
         lo, hi = real[:, j].min(), real[:, j].max()
@@ -651,11 +620,9 @@ def run_experiment(cfg, progress=False):
     torch.set_num_threads(max(1, int(os.environ.get("MDWGAN_THREADS", "2"))))
     device = torch.device(cfg.device)
 
-    # Node index is gid * 16 + local index.  The original 64-slot mobility state
-    # aliases RSU 4+ onto RSUs 0-3; the full-NGSIM runs (up to 8 RSUs) size it
-    # so every vehicle is distinct.  Older configurations keep 64 so their
-    # recorded runs stay exactly reproducible.
-    n_mob = 256 if cfg.noniid.startswith("ngsim") else 64
+    # Node index is gid * 16 + local index; the mobility state is sized so that
+    # every vehicle of the full-NGSIM runs (up to 8 RSUs) is distinct.
+    n_mob = 256 if cfg.noniid.startswith(("ngsim", "tgsim")) else 64
     net_model = NetworkModel(NetworkParams(), seed=cfg.seed, n_nodes=n_mob)
     cells = []
     if cfg.method != "mdwgan":
@@ -671,12 +638,9 @@ def run_experiment(cfg, progress=False):
             nodes = [g * cfg.disc_per_gen + i + 1 for i in range(cfg.disc_per_gen)]
             cells.append(GeneratorCell(g, cfg, nodes, device))
 
-    # Normalisation constants for the reward's resource terms (Eq. 16).
-    # Normalisation constants for Eqs. (8) and (16).  These bound each term so
-    # the weighted sum is a convex combination over commensurable quantities.
-    # cpu_max is the work (in batch-gradient-step units) of the most expensive
-    # schedule the configuration can select: every discriminator active, at the
-    # largest epoch allocation in each player's strategy set.
+    # Normalisation constants for the cost and the DQN reward.  cpu_max is the
+    # work (in batch-gradient steps) of the most expensive schedule: every
+    # discriminator active at the largest epoch allocation.
     max_E_D = max(GameParams().E_D_range) if cfg.use_game else cfg.fixed_E_D
     max_E_G = max(GameParams().E_G_range) if cfg.use_game else cfg.fixed_E_G
     pool = cfg.disc_per_gen
@@ -729,7 +693,7 @@ def run_experiment(cfg, progress=False):
 
 
 def objective_cost(rounds, cfg, norm, final):
-    """Eq. (8) evaluated over the last 20% of rounds (post-convergence)."""
+    """Weighted cost over the last 20% of rounds."""
     if not rounds:
         return float("nan")
     aG, a1, a2, a3, a4 = cfg.objective_weights

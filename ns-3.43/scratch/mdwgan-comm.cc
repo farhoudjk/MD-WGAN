@@ -6,7 +6,7 @@
  * batch to its selected discriminators, each replies with critic feedback, and
  * the round closes when the last reply arrives.
  *
- * This is deliberately decoupled from model training.  The learning dynamics
+ * Decoupled from model training: the learning dynamics
  * are measured by the Python harness; here we vary only the network-side
  * parameters (vehicle count, selected subset size, payload, mobility) so the
  * reported latency and overhead come from the simulated stack rather than from
@@ -273,14 +273,14 @@ int main(int argc, char *argv[]) {
   NodeContainer vehicles;
   vehicles.Create(nVehicles);
 
-  // IEEE 802.11p / DSRC at 10 MHz, as in Table II of the paper.
+  // IEEE 802.11p / DSRC at 10 MHz.
   // Build the channel from scratch rather than from Default(): Default()
   // already installs a Friis loss model, and AddPropagationLoss *chains* onto
   // it rather than replacing it, which double-counts the attenuation (~98 dB
   // of extra loss, putting every link below receiver sensitivity).
   YansWifiChannelHelper channel;
   channel.SetPropagationDelay("ns3::ConstantSpeedPropagationDelayModel");
-  // Log-distance path loss (Eq. 2).  ReferenceLoss is the free-space loss at
+  // Log-distance path loss.  ReferenceLoss is the free-space loss at
   // 1 m for the 5.9 GHz DSRC band, 20log10(4*pi*d*f/c) = 47.86 dB -- ns-3's
   // 46.6777 default is the 2.4 GHz figure and under-models this band.
   channel.AddPropagationLoss("ns3::LogDistancePropagationLossModel",

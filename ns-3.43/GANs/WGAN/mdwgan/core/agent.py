@@ -1,17 +1,9 @@
-"""DQN agent for discriminator subset selection (Sec. IV-C).
+"""Critic selection: DQN agent and rule-based selectors.
 
-The agent scores each discriminator in its local pool and the top-k are made
-active for the round.  Three corrections relative to a naive implementation
-matter for the agent to learn anything at all, and each is exercised by an
-ablation:
-
-  * the reward (Eq. 16) carries a real training-quality term, computed from the
-    *previous* round's loss, not from the current metrics dict compared to
-    itself (which is identically zero);
-  * credit is assigned to every discriminator in the selected subset, not only
-    to the first index, since the action is a set;
-  * a target network stabilises the bootstrap, and transitions record the
-    genuine successor state.
+The DQN agent scores each critic in its local pool and activates the top k.
+The reward compares the training loss with that of the previous round, credit
+is shared by every critic in the selected subset, and a target network
+stabilises the bootstrap.
 """
 import random
 from collections import deque
@@ -21,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-STATE_DIM = 7  # Eq. (14)
+STATE_DIM = 7
 
 
 class QNetwork(nn.Module):
@@ -42,10 +34,9 @@ def normalise(x, lo, hi):
 
 
 def compute_reward(metrics, prev_loss, weights):
-    """Eq. (16): relative GAN-loss improvement minus normalised resource costs.
+    """Relative loss improvement minus the normalised resource costs.
 
-    `prev_loss` is last round's Wasserstein loss for this generator; passing the
-    current round's metrics as its own predecessor makes the first term vanish.
+    `prev_loss` is the Wasserstein loss of this generator in the previous round.
     """
     w1, w2, w3, w4, w5 = weights
     cur = metrics.get("wasserstein", 0.0)
@@ -149,7 +140,7 @@ class DQNAgent:
 # -- non-learning selectors used as ablation / baseline arms -----------------
 
 class RandomSelector:
-    """Random-k subset: the paper's 'Random Parameter Selection' control."""
+    """Uniform random-k subset."""
     name = "random"
 
     def __init__(self, pool_size, k, seed=0, **kw):
@@ -170,11 +161,7 @@ class RandomSelector:
 
 
 class GreedyLossSelector:
-    """Myopic heuristic: pick the k discriminators with the lowest recent loss.
-
-    This is the selection rule the original implementation fell back to, and it
-    is the baseline the RL agent has to beat to justify the DQN at all.
-    """
+    """Greedy-by-loss: the k critics with the lowest smoothed loss."""
     name = "greedy"
 
     def __init__(self, pool_size, k, seed=0, **kw):
@@ -256,30 +243,11 @@ SELECTORS = {
 
 
 class ResidenceAwareSelector:
-    """Mobility-aware discriminator selection.
+    """Mobility-aware critic selection.
 
-    Loss-based selection answers "which discriminator is most informative?" but
-    in a vehicular network the operative question is "which discriminator will
-    still be here when its feedback is needed?".  A vehicle about to exit the
-    serving RSU's coverage contributes a stale or lost update regardless of how
-    good its local loss is, and the round must then proceed with fewer critics.
-
-    We score each candidate by expected useful contribution over the round,
-
-        score_j = informativeness_j  x  P(complete_j)  x  throughput_j
-
-    where P(complete_j) is the probability that vehicle j remains in coverage
-    long enough to return its update.  Writing tau_j for its residence time and
-    T_round for the round duration, and modelling the residual dwell time as
-    exponential with mean tau_j (the memoryless assumption standard in cell
-    residence analysis), this is
-
-        P(complete_j) = exp(-T_round / tau_j).
-
-    The three factors are the three things that actually determine whether a
-    selected node helps: it must carry information, survive to deliver it, and
-    deliver it over a link fast enough to matter.  Loss-greedy selection uses
-    only the first; random uses none.
+    score_j = informativeness_j x P(complete_j) x throughput_j, where
+    P(complete_j) = exp(-T_round / tau_j) is the probability that vehicle j, with
+    residence time tau_j, is still in coverage when the round closes.
     """
     name = "residence"
 

@@ -5,7 +5,8 @@ from concurrent.futures import ProcessPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.data import build_node_dataset_cached
 
-ROOT = "/home/ubuntu/ns-allinone-3.43/ns-3.43/GANs/WGAN/datasets"
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "datasets")
 
 def build(args):
     nid, seed, mt = args

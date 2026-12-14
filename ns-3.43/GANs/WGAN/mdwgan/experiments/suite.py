@@ -1,8 +1,7 @@
-"""Experiment matrix: ablations, baselines, and sensitivity studies.
+"""Experiment matrix.
 
-Each entry returns a list of Config overrides.  `runner.py` expands these over
-seeds and executes them.  Keeping the matrix declarative means every number in
-the paper is traceable to one named arm plus a seed.
+Each entry returns a list of Config overrides; `runner.py` expands these over
+seeds and executes them.
 """
 from dataclasses import replace
 from core.trainer import Config
@@ -13,12 +12,8 @@ def _c(base, name, **kw):
 
 
 def adaptive(base):
-    """Objective-adaptive control: does reading the Eq. (8) weights help?
-
-    For each deployment scenario, the same framework is run with no controller,
-    with a static alpha->configuration map, and with the online dual-ascent
-    controller.  Each arm must be scored under *its own* alpha, so the question
-    asked is: for this weighting, does adapting beat a fixed configuration?
+    """Objective-adaptive control under the five weightings: no controller, the
+    static policy and the online controller.
     """
     from core.adaptive import SCENARIOS
     out = []
@@ -30,8 +25,7 @@ def adaptive(base):
 
 
 # ---------------------------------------------------------------------------
-# 1. Component ablations: leave-one-out and leave-two-out over the three
-#    claimed contributions (RL selection, game-theoretic allocation, ensemble).
+# Component ablations.
 # ---------------------------------------------------------------------------
 def ablations(base):
     return [
@@ -51,22 +45,21 @@ def ablations(base):
         _c(base, "none", selector="random", use_game=False, use_ensemble=False),
 
         # -- finer-grained variants of each mechanism --
-        # Is the *adaptivity* of the coordinator doing the work, or just the
-        # particular (E_D, E_G) it happens to pick?
+        # Epoch game with fixed parameters.
         _c(base, "static-game", adaptive_game=False),
-        # Does conditioning on the trajectory context matter? (old code did not)
+        # No context conditioning.
         _c(base, "unconditional", conditional=False),
-        # Is the supervised term carrying all the accuracy?
+        # No supervised term.
         _c(base, "no-supervised", lambda_sup=0.0),
-        # Is adversarial training contributing anything beyond regression?
+        # No adversarial term.
         _c(base, "supervised-only", use_adversarial=False),
-        # Does performance-weighting the ensemble beat uniform averaging?
+        # Performance-weighted ensemble.
         _c(base, "ensemble-weighted", ensemble_weighting="performance"),
     ]
 
 
 # ---------------------------------------------------------------------------
-# 2. Selection baselines: what the DQN must beat for the RL claim to hold.
+# Critic-selection strategies.
 # ---------------------------------------------------------------------------
 def selection_baselines(base):
     return [
@@ -82,7 +75,7 @@ def selection_baselines(base):
 
 
 # ---------------------------------------------------------------------------
-# 3. Sensitivity studies.
+# Sensitivity studies.
 # ---------------------------------------------------------------------------
 def sensitivity(base):
     out = []
@@ -99,7 +92,7 @@ def sensitivity(base):
     for ng in (2, 4, 6):
         out.append(_c(base, f"gens{ng}", n_generators=ng))
 
-    # (d) reward weighting: the four application scenarios of Sec. V-F7.
+    # (d) reward weighting.
     scenarios = {
         "rw-balanced":   (0.2, 0.2, 0.2, 0.2, 0.2),
         "rw-accuracy":   (0.4, 0.15, 0.15, 0.15, 0.15),
@@ -122,22 +115,16 @@ def sensitivity(base):
 
 
 # ---------------------------------------------------------------------------
-# 4. Non-IID severity: how much does partition heterogeneity matter.
+# Data partitioning.
 # ---------------------------------------------------------------------------
 def noniid(base):
-    """Shard heterogeneity: this is the variable that decides whether learned
-    selection has anything to learn."""
+    """Data partitioning across the critics."""
     return [_c(base, f"noniid-{s}", noniid=s)
             for s in ("segment", "lane", "iid-split", "natural", "shuffled")]
 
 
 def diversity(base):
-    """Does the generator actually use its latent input?
-
-    The baseline generator's sample spread is ~3% of the data's, i.e. it ignores
-    z and is a deterministic predictor wearing a GAN's clothes.  These arms test
-    the two standard remedies and their combination.
-    """
+    """Diversity mechanisms: mode-seeking regulariser and best-of-k supervision."""
     out = [_c(base, "div-none")]
     for lam in (0.1, 0.5, 1.0):
         out.append(_c(base, f"div-ms{lam:g}", lambda_div=lam))
@@ -146,21 +133,6 @@ def diversity(base):
     for k in (4, 16):
         out.append(_c(base, f"div-bok-k{k}", sup_mode="best_of_k", sup_k=k))
     return out
-
-
-def candidates(base):
-    """End-to-end candidates for the final recommended configuration."""
-    best = dict(selector="greedy", sup_mode="best_of_k")
-    return [
-        _c(base, "cand-current"),
-        _c(base, "cand-greedy", selector="greedy"),
-        _c(base, "cand-bok", sup_mode="best_of_k"),
-        _c(base, "cand-greedy-bok", **best),
-        _c(base, "cand-greedy-bok-k2", top_k=2, **best),
-        _c(base, "cand-greedy-bok-ms", lambda_div=0.5, **best),
-        _c(base, "cand-greedy-bok-static", adaptive_game=False, **best),
-        _c(base, "cand-greedy-bok-wens", ensemble_weighting="performance", **best),
-    ]
 
 
 def sota(base):
@@ -177,12 +149,8 @@ def sota(base):
 
 
 def knobs(base):
-    """Which knob carries the adaptive result?
-
-    The controller moves four knobs at once.  Each arm here enables exactly one
-    (plus an all-knobs reference and a no-control control), so the contribution
-    of each is separable.  Run under the network- and resource-weighted
-    scenarios, where the fixed configuration is furthest from optimal.
+    """Controller ablation: one setting enabled at a time, plus all and none, under
+    the network and resource weightings.
     """
     from core.adaptive import SCENARIOS
     out = []
@@ -244,12 +212,44 @@ def partition(base):
             _c(base, "part-shuffled", noniid="ngsim-shuffled", **best)]
 
 
+def sens_channel(base):
+    """Training-side channel sensitivity (full NGSIM): mobility dropout off or
+    doubled, and independent feedback loss of 10/20/30%, for the adaptive
+    framework (balanced weighting, static policy) and two baselines.  The
+    unperturbed level is adapt-balanced-static (adaptive suite) and the
+    baselines of the sota suite."""
+    from core.adaptive import SCENARIOS
+    arms = {"ours": dict(objective_weights=SCENARIOS["balanced"], adaptive_cfg="static"),
+            "fedavg-gan": dict(method="fedavg-gan"),
+            "early-update-mdgan": dict(method="early-update-mdgan")}
+    levels = {"drop-off": dict(mobility_dropout=False), "drop-x2": dict(dropout_scale=2.0),
+              "loss10": dict(packet_loss=0.1), "loss20": dict(packet_loss=0.2),
+              "loss30": dict(packet_loss=0.3)}
+    return [_c(base, f"sens-{lv}-{m}", **kw, **lk)
+            for lv, lk in levels.items() for m, kw in arms.items()]
+
+
+def adaptive_baselines(base):
+    """The objective-adaptive controller attached to the two multi-critic baselines,
+    static and online, under the five weightings.
+    """
+    from core.adaptive import SCENARIOS
+    out = []
+    for m in ("md-gan", "early-update-mdgan"):
+        for name, a in SCENARIOS.items():
+            for mode in ("static", "online"):
+                out.append(_c(base, f"actl-{m}-{name}-{mode}", method=m,
+                              objective_weights=a, adaptive_cfg=mode))
+    return out
+
+
 SUITES = {
+    "sens_channel": sens_channel,
+    "adaptive_baselines": adaptive_baselines,
     "knobs": knobs,
     "adaptive": adaptive,
     "sota": sota,
     "diversity": diversity,
-    "candidates": candidates,
     "ablation": ablations,
     "baseline": selection_baselines,
     "sensitivity": sensitivity,

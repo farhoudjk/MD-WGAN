@@ -30,10 +30,14 @@ import os
 import numpy as np
 import pandas as pd
 
-from .data import FEATURES, FeatureScaler, _windows_from_track, _CACHE_DIR
+from .data import FEATURES, FeatureScaler, _windows_from_track, _CACHE_DIR, WGAN_DIR
 
-NGSIM_FULL = "/home/ubuntu/ns-allinone-3.43/ns-3.43/GANs/WGAN/ngsim_full/ngsim_full.csv"
+NGSIM_FULL = os.path.join(WGAN_DIR, "ngsim_full", "ngsim_full.csv")
 SITE_ORDER = ("i-80", "lankershim", "us-101", "peachtree")
+# Second dataset: TGSIM I-90/I-94 (Chicago), converted to the NGSIM layout by
+# experiments/tgsim_prepare.py.  One site, so every RSU is placed there.
+TGSIM_CSV = os.path.join(WGAN_DIR, "tgsim", "tgsim_i90_94.csv")
+TGSIM_SITES = ("tgsim",)
 CELLS_PER_SITE = 12
 _RAW_COLS = {"Vehicle_ID": "vehicle_id", "Frame_ID": "frame_id",
              "Global_Time": "time", "Local_X": "position_x", "Local_Y": "position_y",
@@ -49,7 +53,7 @@ def _site_key(name):
     return s
 
 
-def load_tracks(csv_path=NGSIM_FULL, hz=5, cache_dir=None):
+def load_tracks(csv_path=NGSIM_FULL, hz=5, cache_dir=None, sites=SITE_ORDER):
     """Contiguous trajectories of the full release, cached as one .npz.
 
     Returns a dict with:
@@ -72,7 +76,7 @@ def load_tracks(csv_path=NGSIM_FULL, hz=5, cache_dir=None):
     df = pd.read_csv(csv_path, usecols=list(_RAW_COLS))
     df = df.rename(columns=_RAW_COLS)
     df["location"] = df["location"].map(_site_key)
-    df = df[df["location"].isin(SITE_ORDER)]
+    df = df[df["location"].isin(sites)]
     # Vehicle and frame ids restart with every 15-minute collection file, so
     # the same id names different cars.  A car is (site, id, continuous time):
     # a new vehicle instance starts whenever the id reappears after > 1 s.
@@ -150,7 +154,7 @@ def site_cells(T, site, n_cells=CELLS_PER_SITE):
 
 def build_ngsim_partitions(n_generators, pool, window=8, test_frac=0.2, seed=0,
                            tracks_per_node=40, test_windows=1000, shuffled=False,
-                           csv_path=NGSIM_FULL, cache_dir=None):
+                           csv_path=NGSIM_FULL, cache_dir=None, sites=SITE_ORDER):
     """One dataset per discriminator, ordered by node id (RSU-major)."""
     cache_dir = cache_dir or _CACHE_DIR
     key = (f"ngsimparts-v3|{os.path.abspath(csv_path)}|{n_generators}|{pool}|{window}|"
@@ -165,15 +169,15 @@ def build_ngsim_partitions(n_generators, pool, window=8, test_frac=0.2, seed=0,
                  "n_tracks": int(z[f"ntr_{i}"])}
                 for i in range(int(z["n_nodes"]))]
 
-    T = load_tracks(csv_path)
+    T = load_tracks(csv_path, sites=sites)
     rng = np.random.default_rng(seed)
-    cells = {s: site_cells(T, s) for s in SITE_ORDER}
+    cells = {s: site_cells(T, s) for s in sites}
     track = lambda i: T["feats"][T["offs"][i]:T["offs"][i + 1]]
 
     node_tracks, node_site = [], []
     for g in range(n_generators):
-        s = SITE_ORDER[g % len(SITE_ORDER)]
-        rank = g // len(SITE_ORDER)
+        s = sites[g % len(sites)]
+        rank = g // len(sites)
         for j in range(pool):
             c = rank * pool + j
             if c >= len(cells[s]):

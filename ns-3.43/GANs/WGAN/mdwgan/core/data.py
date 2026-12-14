@@ -1,6 +1,6 @@
 """NGSIM trajectory data: per-vehicle (context, target) sequence pairs.
 
-Implements the dataset construction described in Sec. V-B of the paper: each
+Each
 sample is a window of W consecutive past feature vectors (the context c) paired
 with the subsequent vector (the target y).  Splits are made per *vehicle track*
 so that no sequence overlaps between train and test, which is what lets RMSE/MAE
@@ -10,7 +10,7 @@ import os
 import numpy as np
 import pandas as pd
 
-# Sec. V-B feature set: longitudinal speed, longitudinal acceleration,
+# Feature set: longitudinal speed, longitudinal acceleration,
 # lane identifier, headway distance to lead vehicle, lateral position.
 FEATURES = ["speed", "acceleration", "lane_id", "spacing", "position_x"]
 
@@ -53,13 +53,8 @@ def _clean(df):
     if missing:
         raise ValueError(f"missing expected NGSIM columns: {missing}")
     df = df[[_ID_COL, _TIME_COL] + FEATURES].copy()
-    # NGSIM leaves spacing blank when the vehicle has no leader, which is the
-    # majority of records (74% here).  Dropping them discards 95% of the usable
-    # tracks, so "no leader" is encoded explicitly as a large headway instead --
-    # it is a meaningful state (free-flow), not missing data.
-    # Keep only records with an observed leader.  NGSIM leaves spacing blank in
-    # free flow, and imputing a constant there makes the feature degenerate
-    # (94% a single value) and the model worse -- measured, not assumed.
+    # Keep only records with an observed leader: NGSIM leaves spacing blank in
+    # free flow.
     df = df[df["spacing"] > 0]
     df = df.replace([np.inf, -np.inf], np.nan).dropna()
     return df
@@ -140,6 +135,7 @@ def build_node_dataset(csv_path, window=8, test_frac=0.2, seed=0, max_tracks=Non
 # max_tracks); without a cache the sweep spends more time in pandas than in
 # training.
 # ---------------------------------------------------------------------------
+WGAN_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
 
 
@@ -178,17 +174,8 @@ def build_node_dataset_cached(csv_path, window=8, test_frac=0.2, seed=0,
 
 
 # ---------------------------------------------------------------------------
-# Genuine non-IID partitioning.
-#
-# The shipped per-node CSVs are random splits of one pool: their raw per-feature
-# means agree to within 0.5%, so every partition is statistically the same and
-# *no* selection rule can outperform any other.  Worse, each node was scaled by
-# its own mean/std, which drives every partition to exactly N(0,1) and erases
-# whatever heterogeneity did exist.
-#
-# Here partitions are cut by road segment (the spatial partitioning the system
-# model actually describes) and all nodes share one global scaler, so a
-# discriminator's shard genuinely differs from its neighbour's.
+# Non-IID partitioning: nodes are cut by road segment or lane and share one
+# global scaler, so the differences between shards are preserved.
 # ---------------------------------------------------------------------------
 
 def build_spatial_partitions(csv_path, n_nodes=10, window=8, test_frac=0.2,
@@ -198,8 +185,7 @@ def build_spatial_partitions(csv_path, n_nodes=10, window=8, test_frac=0.2,
 
     scheme='segment' slices by longitudinal position (distinct traffic regimes
     along the corridor); scheme='lane' slices by lane group (distinct speed and
-    headway distributions); scheme='random' reproduces the original IID split as
-    a control.
+    headway distributions); scheme='random' is an IID split.
     """
     import hashlib
     cache_dir = cache_dir or _CACHE_DIR

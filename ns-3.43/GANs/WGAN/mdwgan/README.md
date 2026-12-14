@@ -1,101 +1,90 @@
-# MD-WGAN: adaptive multi-discriminator WGAN for resource-constrained IoV
+# Objective-adaptive MD-WGAN
 
-Reference implementation and experiment harness for the MD-WGAN framework:
-RSU-hosted conditional WGAN generators, vehicle-hosted critics, DQN-based
-discriminator selection, and game-theoretic epoch allocation.
-
-Every mechanism described in the paper is implemented here and can be switched
-off independently, so each claimed contribution is separately measurable.
+Implementation and per-seed results of the objective-adaptive multi-discriminator
+WGAN framework for the Internet of Vehicles: conditional generators at roadside
+units, critics on vehicles, and a controller that sets the training
+configuration from the deployment's cost priorities.
 
 ## Layout
 
 ```
-mdwgan/
-  core/
-    data.py       NGSIM -> per-vehicle (context, target) windows; per-track
-                  train/test split (no sequence overlap); cached to .npz
-    models.py     conditional G(c,z) and critic D(c,y); WGAN-GP penalty
-    game.py       best-response epoch coordination with online re-estimation
-    agent.py      Double-DQN subset selection + non-learning selectors
-    network.py    802.11p link model (log-distance path loss + Shannon rate)
-    trainer.py    federated round loop (Algorithm 1), evaluation, Eq. (8) cost
-  experiments/
-    suite.py      the experiment matrix (ablation/baseline/sensitivity/non-IID)
-    runner.py     parallel, resumable executor; one JSON per (arm, seed)
-    prewarm.py    pre-builds the dataset cache
-    ns3_sweep.sh  ns-3 802.11p communication sweep
-  analysis/
-    stats.py      bootstrap CIs, paired Wilcoxon, Holm correction, Cohen's d_z
-    report.py     LaTeX tables + figures for the paper
-  docs/
-    REVISION_PLAN.md  diagnosis of the prior rejections and what changed
+core/
+  adaptive.py    objective-adaptive controller (static policy, online dual ascent)
+  agent.py       critic selection: DQN and rule-based selectors
+  setsel.py      critic selection: lazy-greedy and genetic search
+  game.py        game-theoretic epoch allocation
+  models.py      conditional generator and critic, gradient penalty
+  network.py     channel, latency and traffic model
+  trainer.py     training loop, configuration and evaluation
+  baselines.py   HVS-GAN, FedAvg-GAN, MD-GAN, early-update MD-GAN
+  data.py        sampled NGSIM data (NGSIM-S)
+  ngsim.py       full NGSIM release (NGSIM-F) and TGSIM
+experiments/
+  suite.py          experiment matrix
+  runner.py         parallel, resumable runner
+  prewarm.py        builds the dataset cache
+  tgsim_prepare.py  converts TGSIM to the NGSIM column layout
+  ns3_replay.py     replays recorded rounds over ns-3 802.11p
+                    (ns-3.43/scratch/mdwgan-replay.cc)
+results/            one JSON record per configuration and seed
 ```
 
-## Reproducing the results
+## Requirements
+
+Python 3 with `numpy`, `pandas`, `scipy`, `torch` and `psutil`.
+
+## Data
+
+- **NGSIM-S**: `../data.csv`, included in this repository.
+- **NGSIM-F**: the full public release (data.transportation.gov, dataset
+  `8ect-6jqj`), saved as `../ngsim_full/ngsim_full.csv`.
+- **TGSIM**: the I-90/I-94 trajectories (data.transportation.gov, dataset
+  `6a6e-vfvi`), converted with
+  `python experiments/tgsim_prepare.py IN.csv ../tgsim/tgsim_i90_94.csv`.
+
+## Running
+
+From this directory:
 
 ```bash
-PY=/home/ubuntu/ns-allinone-3.43/ns-3.43/myenv/bin/python3
+# NGSIM-S
+python experiments/runner.py --suites sota adaptive knobs ablation baseline \
+    --generators 2 --seeds 5 --rounds 60 --out runs/NGSIM-S
 
-# 1. build the dataset cache (once; ~30 s)
-$PY mdwgan/experiments/prewarm.py 5
+# NGSIM-F
+python experiments/runner.py --suites adaptive adaptive_baselines scale_rsu scale_pool \
+    --noniid ngsim --generators 2 --seeds 5 --rounds 60 --out runs/NGSIM-F
 
-# 2. run the full matrix: 46 arms x 5 seeds
-$PY mdwgan/experiments/runner.py --suites all --seeds 5 --rounds 60 \
-      --generators 4 --disc-per-gen 5 --max-tracks 400 --workers 6
-
-# 3. tables and figures
-$PY mdwgan/analysis/report.py
-
-# 4. ns-3 communication measurements
-cd /home/ubuntu/ns-allinone-3.43/ns-3.43 && ./ns3 build mdwgan-comm
-bash mdwgan/experiments/ns3_sweep.sh
+# TGSIM
+python experiments/runner.py --suites sota adaptive \
+    --noniid tgsim --generators 2 --seeds 5 --rounds 60 --out runs/TGSIM
 ```
 
-The runner is resumable: re-running skips any `(arm, seed)` whose JSON already
-exists, so an interrupted sweep continues where it stopped. Pass `--overwrite`
-to force recomputation.
+The runner skips every record that already exists in the output folder. The
+epoch allocation uses measured wall-clock time, so repeated runs can differ
+slightly.
 
-## Ablation switches
+## Results
 
-All are fields of `core.trainer.Config`:
+| Folder | Content |
+|---|---|
+| `results/NGSIM-S/sota` | proposed framework (fixed) and the four baselines |
+| `results/NGSIM-S/adaptive` | controller off, static and online, five weightings |
+| `results/NGSIM-S/knobs` | controller ablation, one setting at a time |
+| `results/NGSIM-S/ablation` | component ablation |
+| `results/NGSIM-S/baseline` | critic-selection strategies |
+| `results/NGSIM-F/adaptive` | proposed framework, balanced weighting |
+| `results/NGSIM-F/adaptive_baselines` | controller attached to MD-GAN and early-update MD-GAN, balanced weighting |
+| `results/NGSIM-F/scale_rsu`, `scale_pool` | scalability in RSUs and in pool size |
+| `results/TGSIM/sota`, `adaptive` | second dataset |
 
-| Switch | Default | Turns off |
-|---|---|---|
-| `selector` | `dqn` | RL selection (`random`, `greedy`, `roundrobin`, `all`) |
-| `use_game` | `True` | game-theoretic allocation -> fixed `(E_D, E_G)` |
-| `adaptive_game` | `True` | online re-estimation -> static paper constants |
-| `use_ensemble` | `True` | ensemble feedback -> a single critic |
-| `ensemble_weighting` | `uniform` | `performance` weights critics by recent loss |
-| `conditional` | `True` | context conditioning -> unconditional `G(z)` |
-| `use_adversarial` | `True` | critic feedback -> supervised-only |
-| `lambda_sup` | `10.0` | supervised term (`0.0` -> pure adversarial) |
-| `noniid` | `natural` | `shuffled` re-deals partitions IID |
+Files are named `<configuration>__seed<n>.json`. Each holds
 
-## Metrics
+- `config`: the full configuration;
+- `rounds`: one entry per RSU and round, with the active critics, epochs,
+  losses, latency (s), traffic (bytes), compute (`cpu_usage`) and memory (MB);
+- `evals`: accuracy after every round (RMSE, MAE, minADE, CRPS, PICP, mode
+  coverage).
 
-Accuracy is held-out next-step prediction error. The generator is a stochastic
-map, so point predictions are the mean over `eval_samples` latent draws (the
-conditional mean is the Bayes-optimal estimator under squared error).
-
-Alongside RMSE/MAE the harness records mode coverage and a Jensen-Shannon
-proxy, because RMSE alone cannot detect mode collapse — a generator that
-predicts the conditional mean everywhere scores well on RMSE while producing no
-diversity at all.
-
-Resource metrics (CPU, memory) are measured from the training processes.
-Latency and traffic come from the 802.11p model in `network.py`, not from the
-size of files on local disk.
-
-## Notes
-
-The generator head is a **bounded** residual around the last observed frame.
-An unbounded head extrapolates without limit on held-out contexts: in testing it
-produced deltas of ~2300 standard deviations and a test RMSE of ~95 on data
-bounded within 3 standard deviations. The bound is also physically motivated —
-a vehicle's state cannot change arbitrarily between consecutive samples.
-
-Training uses a supervised term alongside the adversarial one. A pure WGAN
-objective rewards distributional realism, which does not constrain per-sample
-prediction error; with `lambda_sup = 0` the held-out RMSE oscillates and does
-not beat a persistence baseline. `lambda_sup` is swept in the sensitivity suite
-so the contribution of each term is quantified rather than assumed.
+Reported costs are means over the last 20% of the rounds; accuracy is the value
+after the last round.

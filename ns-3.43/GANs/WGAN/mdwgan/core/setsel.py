@@ -1,29 +1,10 @@
-"""Set-level discriminator selection.
-
-A greedy top-$k$ rule is optimal when the value of a subset is the sum of its
-members' values.  The selection problem posed by Eq. (8) is not of that form
-once written at set level:
+"""Set-level critic selection.
 
     maximise   sum_{j in S} info_j  -  lambda * redundancy(S)
     subject to max_{j in S} lat_j <= L_max,   sum_{j in S} cost_j <= B
 
-The redundancy term is submodular -- two discriminators holding near-identical
-shards contribute one shard's worth of gradient for two shards' worth of budget
--- and the latency constraint is a max, so one slow vehicle sets the cost of the
-entire synchronisation round.  Neither is visible to a per-item ranking, which
-is why a greedy rule and a learned per-item scorer perform identically on it:
-both optimise the modular part only.
-
-Two solvers are provided over the same objective, so the comparison isolates
-the *objective* from the *search*:
-
-  * `GeneticSelector` -- a small steady-state GA over fixed-size subsets.
-  * `LazyGreedySelector` -- accelerated greedy on the submodular surrogate,
-    which carries the standard (1-1/e) guarantee for monotone submodular
-    maximisation under a cardinality constraint and costs a fraction of the GA.
-
-Both are cheap in absolute terms: the candidate pool is bounded by design, so
-selection is a few milliseconds against a round that costs seconds.
+`LazyGreedySelector` is accelerated greedy on this objective and
+`GeneticSelector` a small steady-state GA over fixed-size subsets.
 """
 import numpy as np
 
@@ -126,10 +107,7 @@ class LazyGreedySelector(_Base):
     """Accelerated greedy on the set objective.
 
     Marginal gains of a submodular function are non-increasing, so a stale gain
-    that already beats every other candidate's upper bound needs no
-    recomputation.  This gives the (1-1/e) guarantee at a small fraction of the
-    naive evaluation count -- the cheap baseline the GA has to justify itself
-    against.
+    that beats every other upper bound needs no recomputation.
     """
     name = "lazygreedy"
 
@@ -157,10 +135,8 @@ class LazyGreedySelector(_Base):
 class GeneticSelector(_Base):
     """Steady-state GA over fixed-size subsets.
 
-    Chromosome: the subset itself. Crossover unions two parents and samples k
-    without replacement; mutation swaps one member for an unused candidate.
-    The population is seeded with the greedy solution so the GA can only
-    improve on it -- any gain reported is a gain over greedy by construction.
+    Crossover unions two parents and samples k without replacement; mutation
+    swaps one member.  The population is seeded with the greedy solution.
     """
     name = "genetic"
 

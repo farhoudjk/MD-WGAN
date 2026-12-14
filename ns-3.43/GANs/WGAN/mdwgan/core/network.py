@@ -1,14 +1,7 @@
-"""IoV communication and resource model (Sec. III-B, III-C).
+"""IoV communication and resource model.
 
-The original implementation estimated "network traffic" from the byte size of
-the CSV files written to local disk, which measures serialisation format rather
-than any property of the vehicular channel.  Here the per-round cost is derived
-from the paper's own equations: log-distance path loss (Eq. 2) feeding the
-Shannon-Hartley rate (Eq. 3), with vehicles moving between rounds so that the
-channel a discriminator sees changes as it traverses the RSU's coverage zone.
-
-Measured process CPU/memory are still recorded, so resource numbers remain
-empirical; only the wireless terms are modelled.
+Log-distance path loss feeding the Shannon-Hartley rate, with vehicles moving
+between rounds.  Process CPU and memory are measured.
 """
 import os
 from dataclasses import dataclass
@@ -26,7 +19,7 @@ class NetworkParams:
     ref_gain: float = 1e-3            # h0 at d0
     ref_distance: float = 1.0         # d0 (m)
     cell_radius: float = 400.0        # RSU coverage radius (m)
-    speed_min: float = 15.0           # m/s (Table II)
+    speed_min: float = 15.0           # m/s
     speed_max: float = 60.0
     round_interval: float = 1.0       # s of mobility between rounds
     bytes_per_param: int = 4          # fp32
@@ -59,7 +52,7 @@ class NetworkModel:
         self.pos = np.clip(self.pos, 5.0, self.p.cell_radius)
 
     def _rate(self, node):
-        """Shannon-Hartley rate (bit/s) for one link (Eqs. 2-3)."""
+        """Shannon-Hartley rate (bit/s) for one link."""
         p = self.p
         d = max(float(self.pos[node % len(self.pos)]), p.ref_distance)
         h = p.ref_gain * (p.ref_distance / d) ** p.path_loss_exp
@@ -69,14 +62,7 @@ class NetworkModel:
 
     # -- mobility-derived availability -------------------------------------
     def residence_time(self, gid, local_idx):
-        """Seconds until this vehicle leaves the serving RSU's coverage.
-
-        Derived from the mobility state the channel model already maintains:
-        position within the cell and signed velocity.  This is the quantity a
-        scheduler needs and that loss-based selection cannot observe -- a
-        discriminator with an excellent local loss is still worthless if it
-        departs before it can return feedback.
-        """
+        """Seconds until this vehicle leaves the serving RSU's coverage."""
         node = (gid * 16 + local_idx) % len(self.pos)
         x, v = float(self.pos[node]), float(self.vel[node])
         edge = self.p.cell_radius if v > 0 else 5.0
@@ -102,18 +88,11 @@ class NetworkModel:
     # -- per-round cost ------------------------------------------------------
     def round_cost(self, gid, subset, rnd, payload_bytes, E_D, E_G,
                    compute_seconds, work_units=None, sync_steps=1):
-        """Latency, traffic, CPU and memory for one federated round.
+        """Latency, traffic, compute and memory for one round.
 
-        Latency is the round-trip of a synchronisation cycle: the generator
-        broadcasts samples to every selected discriminator and waits for all of
-        them, so the communication term is the *slowest* link, not the mean.
-
-        `work_units` is the algorithmic compute actually performed this round
-        (gradient-sample-updates). Wall-clock CPU on a shared, oversubscribed
-        host measures the scheduler and the thread count, not the method, so
-        the comparable per-round compute cost is derived from work units; the
-        measured process figures are retained alongside under *_measured for
-        reference.
+        The communication latency is that of the slowest selected link.  `work_units`
+        is the compute performed this round in gradient-sample updates; the measured
+        process CPU is kept under *_measured.
         """
         self._advance()
         p = self.p

@@ -1,11 +1,7 @@
 """Conditional WGAN-GP models for next-step vehicular trajectory prediction.
 
-Both networks are conditioned on the observed context c (a window of W past
-feature vectors), matching Eq. (1) and Sec. III-A2 of the paper: the generator
-realises yhat = G(c, z) and the critic scores (c, y) pairs rather than marginal
-samples.  Conditioning the critic is what makes the Wasserstein distance a
-distance between *conditional* distributions, which is the quantity the paper's
-RMSE/MAE evaluation actually probes.
+Both networks are conditioned on the context c, a window of W past feature
+vectors: the generator realises yhat = G(c, z) and the critic scores (c, y).
 """
 import torch
 import torch.nn as nn
@@ -38,12 +34,8 @@ class ContextEncoder(nn.Module):
 class Generator(nn.Module):
     """yhat = G(c, z): predicts the next feature vector from context + noise.
 
-    The head is a *bounded* residual around the last observed frame.  Two
-    reasons, one statistical and one physical: an unbounded MLP extrapolates
-    without limit on contexts outside its training support (producing deltas
-    orders of magnitude larger than the data range), and a vehicle's state
-    cannot change arbitrarily between consecutive samples anyway.  `max_delta`
-    is expressed in standard deviations of the per-node scaler.
+    The output is a bounded residual around the last observed frame; `max_delta`
+    is expressed in standard deviations of the scaler.
     """
 
     def __init__(self, window, n_features, noise_dim=16, hidden=128, max_delta=1.0):
@@ -93,7 +85,7 @@ class Critic(nn.Module):
 
 
 def gradient_penalty(critic, ctx, real_y, fake_y):
-    """WGAN-GP penalty enforcing 1-Lipschitz continuity in y (Eq. 25)."""
+    """WGAN-GP penalty enforcing 1-Lipschitz continuity in y."""
     bs = real_y.size(0)
     eps = torch.rand(bs, 1, device=real_y.device)
     interp = (eps * real_y + (1 - eps) * fake_y).requires_grad_(True)
