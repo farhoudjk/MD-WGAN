@@ -1,11 +1,8 @@
-# MD-WGAN: Coordinated Distributed Training of Multi-Discriminator GANs under Mobility
+# Objective-Adaptive Multi-Discriminator WGAN Training for Resource-Constrained Internet of Vehicles
 
 Official implementation and simulation environment for:
 
-> F. Jafari Kaleibar, A. M. Zaki, and M. Litoiu, "Coordinated Distributed
-> Training of Multi-Discriminator GANs under Mobility: A Reinforcement-
-> Learning and Game-Theoretic Framework," *IEEE Transactions on Parallel
-> and Distributed Systems* (under review), 2026.
+> F. Jafari Kaleibar, A. M. Zaki, and M. Litoiu, "Objective-Adaptive Multi-Discriminator WGAN Training for Resource-Constrained Internet of Vehicles" *Vehicular Communications (under review), 2026.
 
 This repository contains two components:
 
