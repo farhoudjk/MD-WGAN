@@ -71,9 +71,8 @@ accepts):
 ./ns3 run "scratch/dsrc-simulations4 --numVehicles=40 --simTime=150 --numRSU=8"
 ```
 
-Simulation output (trace files, mobility logs, resource/latency metrics)
-is written by the simulation. The Python training pipeline below runs
-independently of it.
+The simulation writes trace files, mobility logs and resource/latency metrics.
+The Python training pipeline below runs independently of it.
 
 ### Visualizing with NetAnim
 
