@@ -131,10 +131,9 @@ If you use this code, please cite:
 
 ```bibtex
 @article{jafarikaleibar2026objective,
-  title   = {Objective-Adaptive Multi-Discriminator {WGAN} Training for
-             Resource-Constrained {Internet of Vehicles}},
+  title   = {Adaptive Multi-Discriminator WGAN Framework for Resource-Constrained Internet of Vehicles Using Reinforcement Learning and Game Theory}},
   author  = {Jafari Kaleibar, Farhoud and Zaki, Amr M. and Litoiu, Marin},
-  journal = {Vehicular Communications},
+  journal = {Arxiv},
   year    = {2026},
   note    = {Under review}
 }
